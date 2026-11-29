@@ -12,25 +12,15 @@ from typing import Dict, Any, Optional
 import yaml
 
 from .config import parse_multi_account_config, validate_paired_configs
+from trendradar.utils.time import DEFAULT_TIMEZONE
 
 
-def _get_env_bool(key: str, default: bool = False) -> Optional[bool]:
+def _get_env_bool(key: str) -> Optional[bool]:
     """从环境变量获取布尔值，如果未设置返回 None"""
     value = os.environ.get(key, "").strip().lower()
     if not value:
         return None
     return value in ("true", "1")
-
-
-def _get_env_int(key: str, default: int = 0) -> int:
-    """从环境变量获取整数值"""
-    value = os.environ.get(key, "").strip()
-    if not value:
-        return default
-    try:
-        return int(value)
-    except ValueError:
-        return default
 
 
 def _get_env_int_or_none(key: str) -> Optional[int]:
@@ -55,8 +45,9 @@ def _load_app_config(config_data: Dict) -> Dict:
     advanced = config_data.get("advanced", {})
     return {
         "VERSION_CHECK_URL": advanced.get("version_check_url", ""),
+        "CONFIGS_VERSION_CHECK_URL": advanced.get("configs_version_check_url", ""),
         "SHOW_VERSION_UPDATE": app_config.get("show_version_update", True),
-        "TIMEZONE": _get_env_str("TIMEZONE") or app_config.get("timezone", "Asia/Shanghai"),
+        "TIMEZONE": _get_env_str("TIMEZONE") or app_config.get("timezone", DEFAULT_TIMEZONE),
         "DEBUG": _get_env_bool("DEBUG") if _get_env_bool("DEBUG") is not None else advanced.get("debug", False),
     }
 
@@ -65,12 +56,13 @@ def _load_crawler_config(config_data: Dict) -> Dict:
     """加载爬虫配置"""
     advanced = config_data.get("advanced", {})
     crawler_config = advanced.get("crawler", {})
-    enable_crawler_env = _get_env_bool("ENABLE_CRAWLER")
+    platforms_config = config_data.get("platforms", {})
     return {
         "REQUEST_INTERVAL": crawler_config.get("request_interval", 100),
         "USE_PROXY": crawler_config.get("use_proxy", False),
         "DEFAULT_PROXY": crawler_config.get("default_proxy", ""),
-        "ENABLE_CRAWLER": enable_crawler_env if enable_crawler_env is not None else crawler_config.get("enabled", True),
+        "ENABLE_CRAWLER": platforms_config.get("enabled", True),
+        "PLATFORMS_API_URL": _get_env_str("PLATFORMS_API_URL") or platforms_config.get("api_url", ""),
     }
 
 
@@ -80,17 +72,14 @@ def _load_report_config(config_data: Dict) -> Dict:
 
     # 环境变量覆盖
     sort_by_position_env = _get_env_bool("SORT_BY_POSITION_FIRST")
-    reverse_content_env = _get_env_bool("REVERSE_CONTENT_ORDER")
-    max_news_env = _get_env_int("MAX_NEWS_PER_KEYWORD")
-    display_mode_env = _get_env_str("DISPLAY_MODE")
+    max_news_env = _get_env_int_or_none("MAX_NEWS_PER_KEYWORD")
 
     return {
-        "REPORT_MODE": _get_env_str("REPORT_MODE") or report_config.get("mode", "daily"),
-        "DISPLAY_MODE": display_mode_env or report_config.get("display_mode", "keyword"),
+        "REPORT_MODE": report_config.get("mode", "daily"),
+        "DISPLAY_MODE": report_config.get("display_mode", "keyword"),
         "RANK_THRESHOLD": report_config.get("rank_threshold", 10),
         "SORT_BY_POSITION_FIRST": sort_by_position_env if sort_by_position_env is not None else report_config.get("sort_by_position_first", False),
-        "MAX_NEWS_PER_KEYWORD": max_news_env or report_config.get("max_news_per_keyword", 0),
-        "REVERSE_CONTENT_ORDER": reverse_content_env if reverse_content_env is not None else report_config.get("reverse_content_order", False),
+        "MAX_NEWS_PER_KEYWORD": max_news_env if max_news_env is not None else report_config.get("max_news_per_keyword", 0),
     }
 
 
@@ -100,10 +89,10 @@ def _load_notification_config(config_data: Dict) -> Dict:
     advanced = config_data.get("advanced", {})
     batch_size = advanced.get("batch_size", {})
 
-    enable_notification_env = _get_env_bool("ENABLE_NOTIFICATION")
+    max_accounts_env = _get_env_int_or_none("MAX_ACCOUNTS_PER_CHANNEL")
 
     return {
-        "ENABLE_NOTIFICATION": enable_notification_env if enable_notification_env is not None else notification.get("enabled", True),
+        "ENABLE_NOTIFICATION": notification.get("enabled", True),
         "MESSAGE_BATCH_SIZE": batch_size.get("default", 4000),
         "DINGTALK_BATCH_SIZE": batch_size.get("dingtalk", 20000),
         "FEISHU_BATCH_SIZE": batch_size.get("feishu", 29000),
@@ -111,26 +100,66 @@ def _load_notification_config(config_data: Dict) -> Dict:
         "SLACK_BATCH_SIZE": batch_size.get("slack", 4000),
         "BATCH_SEND_INTERVAL": advanced.get("batch_send_interval", 1.0),
         "FEISHU_MESSAGE_SEPARATOR": advanced.get("feishu_message_separator", "---"),
-        "MAX_ACCOUNTS_PER_CHANNEL": _get_env_int("MAX_ACCOUNTS_PER_CHANNEL") or advanced.get("max_accounts_per_channel", 3),
+        "MAX_ACCOUNTS_PER_CHANNEL": max_accounts_env if max_accounts_env is not None else advanced.get("max_accounts_per_channel", 3),
     }
 
 
-def _load_push_window_config(config_data: Dict) -> Dict:
-    """加载推送窗口配置"""
-    notification = config_data.get("notification", {})
-    push_window = notification.get("push_window", {})
+def _load_schedule_config(config_data: Dict) -> Dict:
+    """
+    加载统一调度配置
 
-    enabled_env = _get_env_bool("PUSH_WINDOW_ENABLED")
-    once_per_day_env = _get_env_bool("PUSH_WINDOW_ONCE_PER_DAY")
+    从 config.yaml 的 schedule 段读取，支持环境变量覆盖。
+    """
+    schedule = config_data.get("schedule", {})
+
+    # 环境变量覆盖
+    enabled_env = _get_env_bool("SCHEDULE_ENABLED")
+    preset_env = _get_env_str("SCHEDULE_PRESET")
+
+    enabled = enabled_env if enabled_env is not None else schedule.get("enabled", False)
+    preset = preset_env or schedule.get("preset", "always_on")
 
     return {
-        "ENABLED": enabled_env if enabled_env is not None else push_window.get("enabled", False),
-        "TIME_RANGE": {
-            "START": _get_env_str("PUSH_WINDOW_START") or push_window.get("start", "08:00"),
-            "END": _get_env_str("PUSH_WINDOW_END") or push_window.get("end", "22:00"),
-        },
-        "ONCE_PER_DAY": once_per_day_env if once_per_day_env is not None else push_window.get("once_per_day", True),
+        "enabled": enabled,
+        "preset": preset,
     }
+
+
+def _load_timeline_data(config_dir: str = "config") -> Dict:
+    """
+    加载 timeline.yaml
+
+    Args:
+        config_dir: 配置目录路径
+
+    Returns:
+        timeline.yaml 的完整数据，找不到时返回空模板
+    """
+    timeline_path = Path(config_dir) / "timeline.yaml"
+    if not timeline_path.exists():
+        print(f"[调度] timeline.yaml 未找到: {timeline_path}，使用空模板")
+        return {
+            "presets": {},
+            "custom": {
+                "default": {
+                    "collect": True,
+                    "analyze": False,
+                    "push": False,
+                    "report_mode": "current",
+                    "ai_mode": "follow_report",
+                    "once": {"analyze": False, "push": False},
+                },
+                "periods": {},
+                "day_plans": {"all_day": {"periods": []}},
+                "week_map": {i: "all_day" for i in range(1, 8)},
+            },
+        }
+
+    with open(timeline_path, "r", encoding="utf-8") as f:
+        data = yaml.safe_load(f)
+
+    print(f"[调度] timeline.yaml 加载成功: {timeline_path}")
+    return data or {}
 
 
 def _load_weight_config(config_data: Dict) -> Dict:
@@ -180,43 +209,267 @@ def _load_rss_config(config_data: Dict) -> Dict:
             "ENABLED": freshness_filter.get("enabled", True),  # 默认启用
             "MAX_AGE_DAYS": max_age_days,
         },
-        "NOTIFICATION": {
-            "ENABLED": advanced_rss.get("notification_enabled", False),
+    }
+
+
+def _load_web_search_config(config_data: Dict, ai_config: Optional[Dict] = None) -> Dict:
+    """加载联网搜索配置"""
+    ws = config_data.get("web_search", {}) or {}
+    advanced = config_data.get("advanced", {}) or {}
+    adv_ws = advanced.get("web_search", {}) or {}
+    adv_crawler = advanced.get("crawler", {}) or {}
+
+    enabled_env = _get_env_bool("WEB_SEARCH_ENABLED")
+    provider_env = _get_env_str("WEB_SEARCH_PROVIDER")
+    api_key_env = _get_env_str("WEB_SEARCH_API_KEY")
+    api_base_env = _get_env_str("WEB_SEARCH_API_BASE")
+    queries_file_env = _get_env_str("SEARCH_QUERIES_PATH")
+
+    provider = (provider_env or ws.get("provider", "deepseek") or "deepseek").strip().lower()
+
+    # 解析 providers 字典，保留用户配置的所有引擎参数
+    raw_providers = ws.get("providers", {}) or {}
+    providers: Dict[str, Dict[str, Any]] = {}
+    for pname, pcfg in raw_providers.items():
+        if isinstance(pcfg, dict):
+            providers[str(pname).lower()] = dict(pcfg)
+
+    # 确保 deepseek 默认结构存在，并支持自动复用 AI Key
+    ds_cfg = dict(providers.get("deepseek", {}))
+    ds_key = ds_cfg.get("api_key", "") or ""
+    if provider == "deepseek" and api_key_env:
+        ds_key = api_key_env
+    elif not ds_key and api_key_env:
+        ds_key = api_key_env
+
+    # 如果未单独配 DeepSeek 搜索 Key，自动尝试复用 AI_API_KEY（当 AI 模型为 deepseek 时）或 DEEPSEEK_API_KEY
+    if not ds_key:
+        env_ds_key = _get_env_str("DEEPSEEK_API_KEY")
+        if env_ds_key:
+            ds_key = env_ds_key
+        elif ai_config:
+            ai_model = str(ai_config.get("MODEL", "") or "").lower()
+            ai_key = str(ai_config.get("API_KEY", "") or "").strip()
+            if ai_key and ("deepseek" in ai_model):
+                ds_key = ai_key
+
+    ds_cfg["api_key"] = ds_key
+    ds_cfg["api_base"] = (
+        (api_base_env if provider == "deepseek" and api_base_env else "")
+        or ds_cfg.get("api_base", "")
+        or "https://api.deepseek.com"
+    )
+    ds_cfg["localization"] = ds_cfg.get("localization", "") or ""
+    providers["deepseek"] = ds_cfg
+
+    # 如果选用的不是 deepseek 且设置了环境变量，覆盖当前 provider 的密钥和地址
+    if provider != "deepseek":
+        p_cfg = dict(providers.get(provider, {}))
+        if api_key_env:
+            p_cfg["api_key"] = api_key_env
+        if api_base_env:
+            p_cfg["api_base"] = api_base_env
+        providers[provider] = p_cfg
+
+    # 数值安全转换
+    def _safe_int(val: Any, default: int, min_val: Optional[int] = None, max_val: Optional[int] = None) -> int:
+        try:
+            res = int(val)
+        except (ValueError, TypeError):
+            res = default
+        if min_val is not None:
+            res = max(min_val, res)
+        if max_val is not None:
+            res = min(max_val, res)
+        return res
+
+    def _safe_float(val: Any, default: float, min_val: float = 0.0, max_val: float = 1.0) -> float:
+        try:
+            res = float(val)
+        except (ValueError, TypeError):
+            res = default
+        return max(min_val, min(max_val, res))
+
+    ws_proxy_url = adv_ws.get("proxy_url", "") or adv_crawler.get("default_proxy", "")
+    query_mode = str(ws.get("query_mode", "direct") or "direct").strip().lower()
+    if query_mode not in ("direct", "smart"):
+        query_mode = "direct"
+
+    return {
+        "ENABLED": enabled_env if enabled_env is not None else bool(ws.get("enabled", False)),
+        "PROVIDER": provider,
+        "QUERIES_FILE": queries_file_env or ws.get("queries_file", "") or "",
+        "QUERY_MODE": query_mode,
+        "FETCH_COUNT": _safe_int(ws.get("fetch_count", 20), 20, min_val=1, max_val=50),
+        "MAX_ITEMS_PER_TOPIC": _safe_int(ws.get("max_items_per_topic", 8), 8, min_val=0),
+        "FRESHNESS_DAYS": _safe_int(ws.get("freshness_days", 7), 7, min_val=0),
+        "DEDUP_DAYS": _safe_int(ws.get("dedup_days", 7), 7, min_val=0),
+        "MIN_SCORE": _safe_float(ws.get("min_score", 0.5), 0.5, 0.0, 1.0),
+        "MIN_AUTHORITY": _safe_int(ws.get("min_authority", -1), -1, min_val=-1, max_val=4),
+        "ALLOW_UNKNOWN_AUTHORITY": bool(ws.get("allow_unknown_authority", True)),
+        "NEED_CONTENT": bool(ws.get("need_content", False)),
+        "NOTIFICATION_SHOW_SNIPPET": bool(ws.get("notification_show_snippet", False)),
+        "PROVIDERS": providers,
+        "REQUEST_INTERVAL": _safe_int(adv_ws.get("request_interval", 1000), 1000, min_val=0),
+        "TIMEOUT": _safe_int(adv_ws.get("timeout", 20), 20, min_val=5),
+        "MAX_RETRIES": _safe_int(adv_ws.get("max_retries", 2), 2, min_val=0),
+        "USE_PROXY": bool(adv_ws.get("use_proxy", False)),
+        "PROXY_URL": ws_proxy_url,
+    }
+
+
+def _load_display_config(config_data: Dict) -> Dict:
+    """加载推送内容显示配置"""
+    display = config_data.get("display", {})
+    regions = display.get("regions", {})
+    standalone = display.get("standalone", {})
+
+    # 默认区域顺序
+    default_region_order = ["hotlist", "rss", "web_search", "new_items", "standalone", "ai_analysis"]
+    region_order = display.get("region_order", default_region_order)
+
+    # 验证 region_order 中的值是否合法
+    valid_regions = {"hotlist", "rss", "web_search", "new_items", "standalone", "ai_analysis"}
+    region_order = [r for r in region_order if r in valid_regions]
+
+    # 如果过滤后为空，使用默认顺序
+    if not region_order:
+        region_order = default_region_order
+
+    # 兼容旧配置：如果用户开启了 web_search 但旧 config.yaml 的 region_order 还没写 web_search，自动补入
+    ws_enabled = bool((config_data.get("web_search") or {}).get("enabled", False)) or (_get_env_bool("WEB_SEARCH_ENABLED") is True)
+    if ws_enabled and "web_search" not in region_order and regions.get("web_search", True):
+        if "rss" in region_order:
+            region_order.insert(region_order.index("rss") + 1, "web_search")
+        elif "hotlist" in region_order:
+            region_order.insert(region_order.index("hotlist") + 1, "web_search")
+        else:
+            region_order.insert(0, "web_search")
+
+    return {
+        # 区域显示顺序
+        "REGION_ORDER": region_order,
+        # 区域开关
+        "REGIONS": {
+            "HOTLIST": regions.get("hotlist", True),
+            "NEW_ITEMS": regions.get("new_items", True),
+            "RSS": regions.get("rss", True),
+            "WEB_SEARCH": regions.get("web_search", True),
+            "STANDALONE": regions.get("standalone", False),
+            "AI_ANALYSIS": regions.get("ai_analysis", True),
+        },
+        # 独立展示区配置
+        "STANDALONE": {
+            "PLATFORMS": standalone.get("platforms", []),
+            "RSS_FEEDS": standalone.get("rss_feeds", []),
+            "MAX_ITEMS": standalone.get("max_items", 20),
         },
     }
 
 
-def _load_standalone_display_config(config_data: Dict) -> Dict:
-    """加载独立展示区配置"""
-    notification = config_data.get("notification", {})
-    standalone = notification.get("standalone_display", {})
+def _load_ai_config(config_data: Dict) -> Dict:
+    """加载 AI 模型配置（LiteLLM 格式）"""
+    ai_config = config_data.get("ai", {})
+
+    timeout_env = _get_env_int_or_none("AI_TIMEOUT")
 
     return {
-        "ENABLED": standalone.get("enabled", False),
-        "PLATFORMS": standalone.get("platforms", []),
-        "RSS_FEEDS": standalone.get("rss_feeds", []),
-        "MAX_ITEMS": standalone.get("max_items", 20),
+        # LiteLLM 核心配置
+        "MODEL": _get_env_str("AI_MODEL") or ai_config.get("model", ""),
+        "API_KEY": _get_env_str("AI_API_KEY") or ai_config.get("api_key", ""),
+        "API_BASE": _get_env_str("AI_API_BASE") or ai_config.get("api_base", ""),
+
+        # 生成参数
+        "TIMEOUT": timeout_env if timeout_env is not None else ai_config.get("timeout", 120),
+        "TEMPERATURE": ai_config.get("temperature", 1.0),
+        "MAX_TOKENS": ai_config.get("max_tokens", 5000),
+
+        # LiteLLM 高级选项
+        "NUM_RETRIES": ai_config.get("num_retries", 2),
+        "FALLBACK_MODELS": ai_config.get("fallback_models", []),
+        "EXTRA_PARAMS": ai_config.get("extra_params", {}),
     }
 
 
 def _load_ai_analysis_config(config_data: Dict) -> Dict:
-    """加载 AI 分析配置"""
+    """加载 AI 分析配置（功能配置，模型配置见 _load_ai_config）"""
     ai_config = config_data.get("ai_analysis", {})
 
     enabled_env = _get_env_bool("AI_ANALYSIS_ENABLED")
-    timeout_env = _get_env_int_or_none("AI_TIMEOUT")
 
     return {
         "ENABLED": enabled_env if enabled_env is not None else ai_config.get("enabled", False),
-        "PROVIDER": _get_env_str("AI_PROVIDER") or ai_config.get("provider", "deepseek"),
-        "API_KEY": _get_env_str("AI_API_KEY") or ai_config.get("api_key", ""),
-        "MODEL": _get_env_str("AI_MODEL") or ai_config.get("model", "deepseek-chat"),
-        "BASE_URL": _get_env_str("AI_BASE_URL") or ai_config.get("base_url", ""),
-        "TIMEOUT": timeout_env if timeout_env is not None else ai_config.get("timeout", 90),
-        "PUSH_MODE": _get_env_str("AI_PUSH_MODE") or ai_config.get("push_mode", "both"),
+        "LANGUAGE": ai_config.get("language", "Chinese"),
+        "PROMPT_FILE": ai_config.get("prompt_file", "ai_analysis_prompt.txt"),
+        "MODE": ai_config.get("mode", "follow_report"),
         "MAX_NEWS_FOR_ANALYSIS": ai_config.get("max_news_for_analysis", 50),
         "INCLUDE_RSS": ai_config.get("include_rss", True),
-        "PROMPT_FILE": ai_config.get("prompt_file", "ai_analysis_prompt.txt"),
+        "INCLUDE_WEB_SEARCH": ai_config.get("include_web_search", True),
+        "SEARCH_SUMMARY_MAX_CHARS": ai_config.get("search_summary_max_chars", 300),
+        "INCLUDE_RANK_TIMELINE": ai_config.get("include_rank_timeline", False),
+        "INCLUDE_STANDALONE": ai_config.get("include_standalone", False),
+    }
+
+
+def _load_ai_translation_config(config_data: Dict) -> Dict:
+    """加载 AI 翻译配置（功能配置，模型配置见 _load_ai_config）"""
+    trans_config = config_data.get("ai_translation", {})
+
+    enabled_env = _get_env_bool("AI_TRANSLATION_ENABLED")
+
+    scope = trans_config.get("scope", {})
+
+    return {
+        "ENABLED": enabled_env if enabled_env is not None else trans_config.get("enabled", False),
+        "LANGUAGE": _get_env_str("AI_TRANSLATION_LANGUAGE") or trans_config.get("language", "English"),
+        "PROMPT_FILE": trans_config.get("prompt_file", "ai_translation_prompt.txt"),
+        "BATCH_SIZE": trans_config.get("batch_size", 100),
+        "BATCH_INTERVAL": trans_config.get("batch_interval", 2),
+        "SCOPE": {
+            "HOTLIST": scope.get("hotlist", True),
+            "RSS": scope.get("rss", True),
+            "WEB_SEARCH": scope.get("web_search", False),
+            "STANDALONE": scope.get("standalone", True),
+        },
+    }
+
+
+def _load_ai_filter_config(config_data: Dict) -> Dict:
+    """加载 AI 智能筛选配置（由 filter.method 控制是否启用）"""
+    ai_filter = config_data.get("ai_filter", {})
+
+    return {
+        "BATCH_SIZE": ai_filter.get("batch_size", 200),
+        "BATCH_INTERVAL": ai_filter.get("batch_interval", 5),
+        "INTERESTS_FILE": ai_filter.get("interests_file"),  # None = 使用默认 config/ai_interests.txt
+        "PROMPT_FILE": ai_filter.get("prompt_file", "prompt.txt"),
+        "EXTRACT_PROMPT_FILE": ai_filter.get("extract_prompt_file", "extract_prompt.txt"),
+        "UPDATE_TAGS_PROMPT_FILE": ai_filter.get("update_tags_prompt_file", "update_tags_prompt.txt"),
+        "RECLASSIFY_THRESHOLD": ai_filter.get("reclassify_threshold", 0.6),
+        "MIN_SCORE": float(ai_filter.get("min_score", 0)),
+    }
+
+
+def _load_filter_config(config_data: Dict) -> Dict:
+    """加载筛选策略配置"""
+    filter_cfg = config_data.get("filter", {})
+
+    # 环境变量兼容：AI_FILTER_ENABLED=true → method=ai
+    env_ai_filter = _get_env_bool("AI_FILTER_ENABLED")
+
+    method = filter_cfg.get("method", "keyword")
+    if env_ai_filter is True:
+        method = "ai"
+
+    # 兼容旧配置：如果 ai_filter.enabled=true 且未显式设置 filter.method
+    if method == "keyword" and not filter_cfg.get("method"):
+        ai_filter = config_data.get("ai_filter", {})
+        if ai_filter.get("enabled", False):
+            method = "ai"
+
+    return {
+        "METHOD": method,  # "keyword" | "ai"
+        "PRIORITY_SORT_ENABLED": filter_cfg.get("priority_sort_enabled", False),  # AI 模式标签优先级排序开关
     }
 
 
@@ -231,6 +484,9 @@ def _load_storage_config(config_data: Dict) -> Dict:
     txt_enabled_env = _get_env_bool("STORAGE_TXT_ENABLED")
     html_enabled_env = _get_env_bool("STORAGE_HTML_ENABLED")
     pull_enabled_env = _get_env_bool("PULL_ENABLED")
+    local_retention_env = _get_env_int_or_none("LOCAL_RETENTION_DAYS")
+    remote_retention_env = _get_env_int_or_none("REMOTE_RETENTION_DAYS")
+    pull_days_env = _get_env_int_or_none("PULL_DAYS")
 
     return {
         "BACKEND": _get_env_str("STORAGE_BACKEND") or storage.get("backend", "auto"),
@@ -241,7 +497,7 @@ def _load_storage_config(config_data: Dict) -> Dict:
         },
         "LOCAL": {
             "DATA_DIR": local.get("data_dir", "output"),
-            "RETENTION_DAYS": _get_env_int("LOCAL_RETENTION_DAYS") or local.get("retention_days", 0),
+            "RETENTION_DAYS": local_retention_env if local_retention_env is not None else local.get("retention_days", 0),
         },
         "REMOTE": {
             "ENDPOINT_URL": _get_env_str("S3_ENDPOINT_URL") or remote.get("endpoint_url", ""),
@@ -249,11 +505,11 @@ def _load_storage_config(config_data: Dict) -> Dict:
             "ACCESS_KEY_ID": _get_env_str("S3_ACCESS_KEY_ID") or remote.get("access_key_id", ""),
             "SECRET_ACCESS_KEY": _get_env_str("S3_SECRET_ACCESS_KEY") or remote.get("secret_access_key", ""),
             "REGION": _get_env_str("S3_REGION") or remote.get("region", ""),
-            "RETENTION_DAYS": _get_env_int("REMOTE_RETENTION_DAYS") or remote.get("retention_days", 0),
+            "RETENTION_DAYS": remote_retention_env if remote_retention_env is not None else remote.get("retention_days", 0),
         },
         "PULL": {
             "ENABLED": pull_enabled_env if pull_enabled_env is not None else pull.get("enabled", False),
-            "DAYS": _get_env_int("PULL_DAYS") or pull.get("days", 7),
+            "DAYS": pull_days_env if pull_days_env is not None else pull.get("days", 7),
         },
     }
 
@@ -300,8 +556,8 @@ def _load_webhook_config(config_data: Dict) -> Dict:
         # Slack
         "SLACK_WEBHOOK_URL": _get_env_str("SLACK_WEBHOOK_URL") or slack.get("webhook_url", ""),
         # 通用 Webhook
-        "GENERIC_WEBHOOK_URL": _get_env_str("GENERIC_WEBHOOK_URL") or generic.get("url", ""),
-        "GENERIC_WEBHOOK_TEMPLATE": _get_env_str("GENERIC_WEBHOOK_TEMPLATE") or generic.get("template", ""),
+        "GENERIC_WEBHOOK_URL": _get_env_str("GENERIC_WEBHOOK_URL") or generic.get("webhook_url", ""),
+        "GENERIC_WEBHOOK_TEMPLATE": _get_env_str("GENERIC_WEBHOOK_TEMPLATE") or generic.get("payload_template", ""),
     }
 
 
@@ -426,23 +682,42 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
     # 通知配置
     config.update(_load_notification_config(config_data))
 
-    # 推送窗口配置
-    config["PUSH_WINDOW"] = _load_push_window_config(config_data)
+    # 统一调度配置
+    config["SCHEDULE"] = _load_schedule_config(config_data)
+    config["_TIMELINE_DATA"] = _load_timeline_data(
+        str(Path(config_path).parent) if config_path else "config"
+    )
 
     # 权重配置
     config["WEIGHT_CONFIG"] = _load_weight_config(config_data)
 
     # 平台配置
-    config["PLATFORMS"] = config_data.get("platforms", [])
+    platforms_config = config_data.get("platforms", {})
+    config["PLATFORMS"] = [p for p in platforms_config.get("sources", []) if p.get("enabled", True)]
 
     # RSS 配置
     config["RSS"] = _load_rss_config(config_data)
 
+    # AI 模型共享配置
+    config["AI"] = _load_ai_config(config_data)
+
+    # 联网搜索配置（放在 AI 之后，方便 DeepSeek 自动复用 AI_API_KEY）
+    config["WEB_SEARCH"] = _load_web_search_config(config_data, ai_config=config["AI"])
+
     # AI 分析配置
     config["AI_ANALYSIS"] = _load_ai_analysis_config(config_data)
 
-    # 独立展示区配置
-    config["STANDALONE_DISPLAY"] = _load_standalone_display_config(config_data)
+    # AI 翻译配置
+    config["AI_TRANSLATION"] = _load_ai_translation_config(config_data)
+
+    # AI 智能筛选配置
+    config["AI_FILTER"] = _load_ai_filter_config(config_data)
+
+    # 筛选策略配置
+    config["FILTER"] = _load_filter_config(config_data)
+
+    # 推送内容显示配置
+    config["DISPLAY"] = _load_display_config(config_data)
 
     # 存储配置
     config["STORAGE"] = _load_storage_config(config_data)
